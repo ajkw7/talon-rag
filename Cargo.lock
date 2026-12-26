@@ -2506,6 +2506,7 @@ dependencies = [
  "talon-embed",
  "talon-index",
  "talon-mcp",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2543,6 +2544,7 @@ dependencies = [
  "talon-core",
  "talon-embed",
  "tantivy",
+ "tempfile",
  "tokio",
  "tracing",
 ]

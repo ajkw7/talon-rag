@@ -20,3 +20,8 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 talon-embed = { workspace = true }
+
+# Runs itself as a fake server process, so it needs its own `main`.
+[[test]]
+name = "stdio_client"
+harness = false

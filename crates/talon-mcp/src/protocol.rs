@@ -4,6 +4,11 @@ use serde_json::Value;
 pub const JSONRPC_VERSION: &str = "2.0";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Most messages accepted in one JSON-RPC batch.
+pub const MAX_BATCH_MESSAGES: usize = 64;
+/// Most bytes the client reads from one HTTP response, including a whole SSE stream.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const SESSION_HEADER: &str = "mcp-session-id";
 
 pub const ERR_PARSE: i32 = -32700;
 pub const ERR_INVALID_REQUEST: i32 = -32600;

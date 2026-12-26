@@ -42,3 +42,42 @@ fn ort_loads_pytorch_and_jax_exported_models() -> Result<()> {
     assert_eq!(projected[0].len(), 16);
     Ok(())
 }
+
+#[test]
+fn text_beyond_the_sequence_length_affects_embeddings_and_rerank_scores() -> Result<()> {
+    let dir = fixtures_dir();
+    let tok = VocabTokenizer::from_json_file(&dir.join("vocab.json"), 32)?;
+    let embedder = OnnxEmbedder::load(&dir.join("bi_encoder.onnx"), tok.clone(), 32)?;
+    let reranker = OnnxReranker::load(&dir.join("cross_encoder.onnx"), tok)?;
+
+    // Both passages share their first 60 tokens, almost twice the model's whole sequence.
+    let head =
+        "baking sourdough bread with high hydration flour gardening tomatoes in raised beds "
+            .repeat(5);
+    let relevant = format!("{head} tantivy bm25 lexical search combined with pgvector hnsw");
+    let unrelated = format!("{head} astronomy telescope alignment for lunar craters");
+    let query = "hybrid retrieval bm25 vector";
+
+    let vectors = embedder.embed_batch(&[query, &relevant, &unrelated])?;
+    let similarity = |i: usize| talon_embed::cosine_similarity(&vectors[0], &vectors[i]);
+    assert!(similarity(1)? > similarity(2)? + 0.01);
+
+    let scores = reranker.score_batch(query, &[&relevant, &unrelated])?;
+    assert!(scores[0] > scores[1] + 0.01, "{scores:?}");
+    Ok(())
+}
+
+#[test]
+fn fixed_sequence_length_mismatch_is_rejected_at_load() -> Result<()> {
+    let dir = fixtures_dir();
+    let tok = VocabTokenizer::from_json_file(&dir.join("vocab.json"), 64)?;
+    for message in [
+        OnnxEmbedder::load(&dir.join("bi_encoder.onnx"), tok.clone(), 32).err(),
+        OnnxReranker::load(&dir.join("cross_encoder.onnx"), tok).err(),
+    ]
+    .map(|e| e.map(|e| e.to_string()).unwrap_or_default())
+    {
+        assert!(message.contains("sequence length of 32"), "{message}");
+    }
+    Ok(())
+}

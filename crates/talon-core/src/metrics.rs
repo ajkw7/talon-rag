@@ -66,6 +66,8 @@ pub fn ndcg_at_k(retrieved: &[String], relevant: &HashSet<String>, k: usize) -> 
     }
 }
 
+/// Average the metrics over queries. Each row is `(retrieved, relevant)` document ids, with the
+/// retrieved ids unique and in rank order.
 pub fn evaluate_retrieval(results: &[(Vec<String>, Vec<String>)], k: usize) -> EvalSummary {
     if results.is_empty() {
         return EvalSummary {

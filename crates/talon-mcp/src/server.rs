@@ -1,9 +1,11 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use talon_core::{Document, HybridMode, SearchQuery};
 use talon_index::HybridEngine;
 
+use crate::message::{Incoming, Payload, Reply};
 use crate::protocol::{
     CallToolParams, CallToolResult, ContentBlock, ERR_INTERNAL, ERR_INVALID_PARAMS,
     ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, GetPromptResult, ImplementationInfo,
@@ -146,6 +148,31 @@ impl McpServer {
         })
     }
 
+    /// Handle a decoded payload. Returns `None` if it contains nothing to answer.
+    pub(crate) async fn handle_payload(&self, payload: Payload) -> Option<Reply> {
+        match payload {
+            Payload::Single(message) => self.handle_incoming(message).await.map(Reply::Single),
+            Payload::Batch(messages) => {
+                let mut responses = Vec::new();
+                for message in messages {
+                    responses.extend(self.handle_incoming(message).await);
+                }
+                (!responses.is_empty()).then_some(Reply::Batch(responses))
+            }
+        }
+    }
+
+    async fn handle_incoming(&self, message: Incoming) -> Option<JsonRpcResponse> {
+        match message {
+            Incoming::Request { id, request } => {
+                let server = self.clone();
+                contain_panic(id, async move { server.handle_request(request).await }).await
+            }
+            Incoming::Notification | Incoming::Response => None,
+            Incoming::Invalid(error) => Some(error),
+        }
+    }
+
     fn handle_initialize(&self) -> std::result::Result<Value, (i32, String)> {
         let res = InitializeResult {
             protocol_version: MCP_PROTOCOL_VERSION.into(),
@@ -206,14 +233,34 @@ impl McpServer {
             .get("query")
             .and_then(Value::as_str)
             .ok_or_else(|| (ERR_INVALID_PARAMS, "missing 'query' string".into()))?;
-        let top_k = args.get("top_k").and_then(Value::as_u64).unwrap_or(5) as usize;
-        let mode: HybridMode = match args.get("mode").and_then(Value::as_str) {
-            Some("linear_calibrated") => HybridMode::LinearCalibrated,
-            Some("lexical_only") => HybridMode::LexicalOnly,
-            Some("dense_only") => HybridMode::DenseOnly,
-            _ => HybridMode::Rrf,
+        let top_k = match args.get("top_k") {
+            None => 5,
+            Some(raw) => raw
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    (
+                        ERR_INVALID_PARAMS,
+                        "'top_k' must be a positive integer".into(),
+                    )
+                })?,
         };
-        let rerank = args.get("rerank").and_then(Value::as_bool).unwrap_or(false);
+        let mode = match args.get("mode") {
+            None => HybridMode::Rrf,
+            Some(raw) => match raw.as_str() {
+                Some("rrf") => HybridMode::Rrf,
+                Some("linear_calibrated") => HybridMode::LinearCalibrated,
+                Some("lexical_only") => HybridMode::LexicalOnly,
+                Some("dense_only") => HybridMode::DenseOnly,
+                _ => return Err((ERR_INVALID_PARAMS, format!("unknown 'mode': {raw}"))),
+            },
+        };
+        let rerank = match args.get("rerank") {
+            None => false,
+            Some(raw) => raw
+                .as_bool()
+                .ok_or_else(|| (ERR_INVALID_PARAMS, "'rerank' must be a boolean".into()))?,
+        };
 
         let mut query = SearchQuery::new(query_text, top_k);
         query.mode = mode;
@@ -332,16 +379,20 @@ impl McpServer {
             .and_then(|a| a.get("question"))
             .and_then(Value::as_str)
             .ok_or_else(|| (ERR_INVALID_PARAMS, "missing 'question' argument".into()))?;
-        let top_k = args
-            .and_then(|a| a.get("top_k"))
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<usize>().ok())
-            .or_else(|| {
-                args.and_then(|a| a.get("top_k"))
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-            })
-            .unwrap_or(4);
+        // Prompt arguments are strings in MCP; numbers are accepted too.
+        let top_k = match args.and_then(|a| a.get("top_k")) {
+            None => 4,
+            Some(raw) => raw
+                .as_str()
+                .and_then(|s| s.parse::<usize>().ok())
+                .or_else(|| raw.as_u64().and_then(|n| usize::try_from(n).ok()))
+                .ok_or_else(|| {
+                    (
+                        ERR_INVALID_PARAMS,
+                        "'top_k' must be a positive integer".into(),
+                    )
+                })?,
+        };
 
         let query = SearchQuery::new(question, top_k);
         let hits = self
@@ -371,5 +422,23 @@ impl McpServer {
             }],
         };
         serde_json::to_value(prompt).map_err(|e| (ERR_INTERNAL, e.to_string()))
+    }
+}
+
+/// Run a handler in its own task so that a panic becomes an error response.
+async fn contain_panic<F>(id: Value, handler: F) -> Option<JsonRpcResponse>
+where
+    F: Future<Output = Option<JsonRpcResponse>> + Send + 'static,
+{
+    match tokio::spawn(handler).await {
+        Ok(response) => response,
+        Err(e) => {
+            tracing::error!("MCP request handler failed: {e}");
+            Some(JsonRpcResponse::err(
+                id,
+                ERR_INTERNAL,
+                "internal error while handling the request",
+            ))
+        }
     }
 }

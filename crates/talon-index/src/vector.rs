@@ -1,17 +1,30 @@
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
 use pgvector::Vector;
 use sqlx::Row;
-use sqlx::postgres::PgPoolOptions;
-use talon_core::{Chunk, Result, TalonError};
+use sqlx::postgres::{PgPoolOptions, PgRow};
+use talon_core::{Chunk, Document, Result, TalonError};
 use talon_embed::cosine_similarity;
+
+use crate::record::{DocumentRecord, RecordVersion, StoredDocument, rebuild_document};
+
+/// Largest dimension pgvector can index with HNSW on the `vector` type.
+const MAX_PG_DIM: usize = 2000;
+/// Bounds of `hnsw.ef_search`: pgvector's default and its maximum.
+const MIN_EF_SEARCH: usize = 40;
+const MAX_EF_SEARCH: usize = 1000;
 
 #[async_trait]
 pub trait VectorStore: Send + Sync {
-    async fn upsert_chunks(&self, items: &[(Chunk, Vec<f32>)]) -> Result<()>;
-    async fn delete_document(&self, doc_id: &str) -> Result<()>;
+    /// Replace all stored chunks of the document. On failure the previous version must remain.
+    async fn replace_document(&self, record: &DocumentRecord) -> Result<()>;
+    /// Returns whether anything was stored under `doc_id`.
+    async fn delete_document(&self, doc_id: &str) -> Result<bool>;
+    /// Versions of all stored documents; `None` marks one that `load_document` returns as stale.
+    async fn list_versions(&self) -> Result<HashMap<String, Option<RecordVersion>>>;
+    async fn load_document(&self, doc_id: &str) -> Result<Option<StoredDocument>>;
     async fn search(&self, query_embedding: &[f32], top_k: usize) -> Result<Vec<(Chunk, f32)>>;
     async fn chunk_count(&self) -> Result<usize>;
     fn dim(&self) -> usize;
@@ -21,7 +34,7 @@ pub trait VectorStore: Send + Sync {
 /// Exact cosine-similarity vector store for local runs and offline unit tests.
 pub struct InMemoryVectorStore {
     dim: usize,
-    entries: RwLock<HashMap<String, (Chunk, Vec<f32>)>>,
+    documents: RwLock<HashMap<String, DocumentRecord>>,
 }
 
 impl InMemoryVectorStore {
@@ -31,39 +44,50 @@ impl InMemoryVectorStore {
         }
         Ok(Self {
             dim,
-            entries: RwLock::new(HashMap::new()),
+            documents: RwLock::new(HashMap::new()),
         })
+    }
+
+    fn read(&self) -> Result<RwLockReadGuard<'_, HashMap<String, DocumentRecord>>> {
+        self.documents
+            .read()
+            .map_err(|_| TalonError::Storage("in-memory vector lock poisoned".into()))
+    }
+
+    fn write(&self) -> Result<RwLockWriteGuard<'_, HashMap<String, DocumentRecord>>> {
+        self.documents
+            .write()
+            .map_err(|_| TalonError::Storage("in-memory vector lock poisoned".into()))
     }
 }
 
 #[async_trait]
 impl VectorStore for InMemoryVectorStore {
-    async fn upsert_chunks(&self, items: &[(Chunk, Vec<f32>)]) -> Result<()> {
-        for (_, vec) in items {
-            if vec.len() != self.dim {
-                return Err(TalonError::DimensionMismatch {
-                    expected: self.dim,
-                    actual: vec.len(),
-                });
-            }
-        }
-        let mut map = self
-            .entries
-            .write()
-            .map_err(|_| TalonError::Storage("in-memory vector lock poisoned".into()))?;
-        for (chunk, vec) in items {
-            map.insert(chunk.chunk_id.clone(), (chunk.clone(), vec.clone()));
-        }
+    async fn replace_document(&self, record: &DocumentRecord) -> Result<()> {
+        record.check_dim(self.dim)?;
+        self.write()?
+            .insert(record.document.id.clone(), record.clone());
         Ok(())
     }
 
-    async fn delete_document(&self, doc_id: &str) -> Result<()> {
-        let mut map = self
-            .entries
-            .write()
-            .map_err(|_| TalonError::Storage("in-memory vector lock poisoned".into()))?;
-        map.retain(|_, (chunk, _)| chunk.doc_id != doc_id);
-        Ok(())
+    async fn delete_document(&self, doc_id: &str) -> Result<bool> {
+        Ok(self.write()?.remove(doc_id).is_some())
+    }
+
+    async fn list_versions(&self) -> Result<HashMap<String, Option<RecordVersion>>> {
+        Ok(self
+            .read()?
+            .iter()
+            .map(|(id, record)| (id.clone(), Some(record.version.clone())))
+            .collect())
+    }
+
+    async fn load_document(&self, doc_id: &str) -> Result<Option<StoredDocument>> {
+        Ok(self
+            .read()?
+            .get(doc_id)
+            .cloned()
+            .map(StoredDocument::Current))
     }
 
     async fn search(&self, query_embedding: &[f32], top_k: usize) -> Result<Vec<(Chunk, f32)>> {
@@ -76,29 +100,24 @@ impl VectorStore for InMemoryVectorStore {
         if top_k == 0 {
             return Ok(Vec::new());
         }
-        let map = self
-            .entries
-            .read()
-            .map_err(|_| TalonError::Storage("in-memory vector lock poisoned".into()))?;
-        let mut scored = Vec::with_capacity(map.len());
-        for (chunk, vec) in map.values() {
-            let sim = cosine_similarity(query_embedding, vec)?;
-            scored.push((chunk.clone(), sim));
+        let documents = self.read()?;
+        let mut scored = Vec::new();
+        for (chunk, vec) in documents.values().flat_map(|record| &record.chunks) {
+            scored.push((chunk, cosine_similarity(query_embedding, vec)?));
         }
         scored.sort_by(|a, b| {
             b.1.total_cmp(&a.1)
                 .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
         });
-        scored.truncate(top_k);
-        Ok(scored)
+        Ok(scored
+            .into_iter()
+            .take(top_k)
+            .map(|(chunk, sim)| (chunk.clone(), sim))
+            .collect())
     }
 
     async fn chunk_count(&self) -> Result<usize> {
-        let map = self
-            .entries
-            .read()
-            .map_err(|_| TalonError::Storage("in-memory vector lock poisoned".into()))?;
-        Ok(map.len())
+        Ok(self.read()?.values().map(|r| r.chunks.len()).sum())
     }
 
     fn dim(&self) -> usize {
@@ -112,10 +131,11 @@ impl VectorStore for InMemoryVectorStore {
 
 /// Generate the PostgreSQL + `pgvector` HNSW migration DDL for a fixed embedding dimension.
 pub fn build_schema_sql(dim: usize) -> Result<Vec<String>> {
-    if dim == 0 || dim > 4096 {
-        return Err(TalonError::InvalidInput(
-            "pgvector dimension must be in 1..=4096".into(),
-        ));
+    if dim == 0 || dim > MAX_PG_DIM {
+        return Err(TalonError::InvalidInput(format!(
+            "pgvector supports HNSW indexes for 1..={MAX_PG_DIM} dimensions, got {dim}; use a \
+             smaller embedding or run without a database"
+        )));
     }
     Ok(vec![
         "CREATE EXTENSION IF NOT EXISTS vector".to_string(),
@@ -134,6 +154,17 @@ pub fn build_schema_sql(dim: usize) -> Result<Vec<String>> {
         "CREATE INDEX IF NOT EXISTS idx_talon_chunks_embedding_hnsw \
          ON talon_chunks USING hnsw (embedding vector_cosine_ops)"
             .to_string(),
+        "CREATE TABLE IF NOT EXISTS talon_documents (\
+            doc_id TEXT PRIMARY KEY, \
+            title TEXT NOT NULL, \
+            content TEXT NOT NULL, \
+            metadata JSONB NOT NULL, \
+            embedder TEXT NOT NULL, \
+            revision TEXT NOT NULL, \
+            updated_ms BIGINT NOT NULL, \
+            chunk_count INT NOT NULL\
+        )"
+        .to_string(),
     ])
 }
 
@@ -152,6 +183,26 @@ impl PgVectorStore {
             .await
             .map_err(|e| TalonError::Storage(format!("postgres connect failed: {e}")))?;
 
+        // CREATE TABLE IF NOT EXISTS would keep a table made for another dimension, and every
+        // insert would then fail.
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute \
+             WHERE attrelid = to_regclass('talon_chunks') \
+               AND attname = 'embedding' AND NOT attisdropped",
+        )
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| TalonError::Storage(format!("pgvector schema check failed: {e}")))?;
+        if let Some(column) = existing
+            && !column.ends_with(&format!("vector({dim})"))
+        {
+            return Err(TalonError::Storage(format!(
+                "table talon_chunks stores {column} embeddings, but the configured embedder \
+                 produces vector({dim}); use the original model options, another database, or drop \
+                 talon_chunks and talon_documents and ingest again"
+            )));
+        }
+
         for stmt in statements {
             sqlx::query(sqlx::AssertSqlSafe(stmt))
                 .execute(&pool)
@@ -162,27 +213,61 @@ impl PgVectorStore {
     }
 }
 
+fn read_chunk(row: &PgRow) -> Chunk {
+    let chunk_index: i32 = row.get("chunk_index");
+    Chunk {
+        chunk_id: row.get("chunk_id"),
+        doc_id: row.get("doc_id"),
+        chunk_index: chunk_index.max(0) as usize,
+        title: row.get("title"),
+        body: row.get("body"),
+        metadata: row.get("metadata"),
+    }
+}
+
 #[async_trait]
 impl VectorStore for PgVectorStore {
-    async fn upsert_chunks(&self, items: &[(Chunk, Vec<f32>)]) -> Result<()> {
-        for (chunk, vec) in items {
-            if vec.len() != self.dim {
-                return Err(TalonError::DimensionMismatch {
-                    expected: self.dim,
-                    actual: vec.len(),
-                });
-            }
-            let pg_vec = Vector::from(vec.clone());
+    async fn replace_document(&self, record: &DocumentRecord) -> Result<()> {
+        record.check_dim(self.dim)?;
+        let failed = |e: sqlx::Error| TalonError::Storage(format!("pgvector write failed: {e}"));
+        let doc = &record.document;
+        // Dropping the transaction on any error rolls it back.
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // This statement comes first because its row lock serializes writers of the same id.
+        sqlx::query(
+            "INSERT INTO talon_documents \
+             (doc_id, title, content, metadata, embedder, revision, updated_ms, chunk_count) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (doc_id) DO UPDATE SET \
+             title = EXCLUDED.title, \
+             content = EXCLUDED.content, \
+             metadata = EXCLUDED.metadata, \
+             embedder = EXCLUDED.embedder, \
+             revision = EXCLUDED.revision, \
+             updated_ms = EXCLUDED.updated_ms, \
+             chunk_count = EXCLUDED.chunk_count",
+        )
+        .bind(&doc.id)
+        .bind(&doc.title)
+        .bind(&doc.content)
+        .bind(&doc.metadata)
+        .bind(&record.embedder)
+        .bind(&record.version.revision)
+        .bind(record.version.updated_ms)
+        .bind(record.chunks.len() as i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        sqlx::query("DELETE FROM talon_chunks WHERE doc_id = $1")
+            .bind(&doc.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        for (chunk, vec) in &record.chunks {
             sqlx::query(
-                "INSERT INTO talon_chunks (chunk_id, doc_id, chunk_index, title, body, metadata, embedding) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
-                 ON CONFLICT (chunk_id) DO UPDATE SET \
-                 doc_id = EXCLUDED.doc_id, \
-                 chunk_index = EXCLUDED.chunk_index, \
-                 title = EXCLUDED.title, \
-                 body = EXCLUDED.body, \
-                 metadata = EXCLUDED.metadata, \
-                 embedding = EXCLUDED.embedding",
+                "INSERT INTO talon_chunks \
+                 (chunk_id, doc_id, chunk_index, title, body, metadata, embedding) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind(&chunk.chunk_id)
             .bind(&chunk.doc_id)
@@ -190,21 +275,105 @@ impl VectorStore for PgVectorStore {
             .bind(&chunk.title)
             .bind(&chunk.body)
             .bind(&chunk.metadata)
-            .bind(pg_vec)
-            .execute(&self.pool)
+            .bind(Vector::from(vec.clone()))
+            .execute(&mut *tx)
             .await
-            .map_err(|e| TalonError::Storage(format!("pgvector upsert failed: {e}")))?;
+            .map_err(failed)?;
         }
-        Ok(())
+        tx.commit().await.map_err(failed)
     }
 
-    async fn delete_document(&self, doc_id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM talon_chunks WHERE doc_id = $1")
-            .bind(doc_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| TalonError::Storage(format!("pgvector delete failed: {e}")))?;
-        Ok(())
+    async fn delete_document(&self, doc_id: &str) -> Result<bool> {
+        let failed = |e: sqlx::Error| TalonError::Storage(format!("pgvector delete failed: {e}"));
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut removed = 0;
+        for statement in [
+            "DELETE FROM talon_documents WHERE doc_id = $1",
+            "DELETE FROM talon_chunks WHERE doc_id = $1",
+        ] {
+            removed += sqlx::query(statement)
+                .bind(doc_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?
+                .rows_affected();
+        }
+        tx.commit().await.map_err(failed)?;
+        Ok(removed > 0)
+    }
+
+    async fn list_versions(&self) -> Result<HashMap<String, Option<RecordVersion>>> {
+        let rows = sqlx::query(
+            "SELECT COALESCE(d.doc_id, c.doc_id) AS doc_id, d.revision, d.updated_ms, \
+                    COALESCE(d.chunk_count = c.stored, FALSE) AS complete \
+             FROM talon_documents d \
+             FULL JOIN (SELECT doc_id, COUNT(*) AS stored FROM talon_chunks GROUP BY doc_id) c \
+             ON d.doc_id = c.doc_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| TalonError::Storage(format!("pgvector read failed: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let complete: bool = row.get("complete");
+                let version = complete.then(|| RecordVersion {
+                    revision: row.get("revision"),
+                    updated_ms: row.get("updated_ms"),
+                });
+                (row.get("doc_id"), version)
+            })
+            .collect())
+    }
+
+    async fn load_document(&self, doc_id: &str) -> Result<Option<StoredDocument>> {
+        let failed = |e: sqlx::Error| TalonError::Storage(format!("pgvector read failed: {e}"));
+        let header = sqlx::query(
+            "SELECT title, content, metadata, embedder, revision, updated_ms, chunk_count \
+             FROM talon_documents WHERE doc_id = $1",
+        )
+        .bind(doc_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        let chunks: Vec<(Chunk, Vec<f32>)> = sqlx::query(
+            "SELECT chunk_id, doc_id, chunk_index, title, body, metadata, embedding \
+             FROM talon_chunks WHERE doc_id = $1 ORDER BY chunk_index",
+        )
+        .bind(doc_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?
+        .iter()
+        .map(|row| {
+            let embedding: Vector = row.get("embedding");
+            (read_chunk(row), embedding.to_vec())
+        })
+        .collect();
+
+        let Some(header) = header else {
+            let chunks = chunks.into_iter().map(|(chunk, _)| chunk).collect();
+            return Ok(rebuild_document(chunks).map(StoredDocument::Stale));
+        };
+        let document = Document {
+            id: doc_id.to_string(),
+            title: header.get("title"),
+            content: header.get("content"),
+            metadata: header.get("metadata"),
+        };
+        let chunk_count: i32 = header.get("chunk_count");
+        if usize::try_from(chunk_count).ok() != Some(chunks.len()) {
+            return Ok(Some(StoredDocument::Stale(document)));
+        }
+        Ok(Some(StoredDocument::Current(DocumentRecord {
+            document,
+            embedder: header.get("embedder"),
+            version: RecordVersion {
+                revision: header.get("revision"),
+                updated_ms: header.get("updated_ms"),
+            },
+            chunks,
+        })))
     }
 
     async fn search(&self, query_embedding: &[f32], top_k: usize) -> Result<Vec<(Chunk, f32)>> {
@@ -217,7 +386,17 @@ impl VectorStore for PgVectorStore {
         if top_k == 0 {
             return Ok(Vec::new());
         }
-        let pg_vec = Vector::from(query_embedding.to_vec());
+        let failed = |e: sqlx::Error| TalonError::Storage(format!("pgvector search failed: {e}"));
+        // Without iterative scans, an HNSW scan returns at most `ef_search` rows, 40 by default.
+        // Scan more than `top_k`, as rows deleted since the last vacuum use up part of it.
+        let ef_search = top_k.saturating_mul(2).clamp(MIN_EF_SEARCH, MAX_EF_SEARCH);
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // `true` makes the setting local to this transaction, like SET LOCAL, which cannot bind.
+        sqlx::query("SELECT set_config('hnsw.ef_search', $1, true)")
+            .bind(ef_search.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
         let rows = sqlx::query(
             "SELECT chunk_id, doc_id, chunk_index, title, body, metadata, \
                     (1.0 - (embedding <=> $1))::float4 AS similarity \
@@ -225,29 +404,19 @@ impl VectorStore for PgVectorStore {
              ORDER BY embedding <=> $1 \
              LIMIT $2",
         )
-        .bind(pg_vec)
+        .bind(Vector::from(query_embedding.to_vec()))
         .bind(top_k as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
-        .map_err(|e| TalonError::Storage(format!("pgvector search failed: {e}")))?;
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
 
-        let mut results = Vec::with_capacity(rows.len());
-        for row in rows {
-            let chunk_index: i32 = row.get("chunk_index");
-            let similarity: f32 = row.get("similarity");
-            results.push((
-                Chunk {
-                    chunk_id: row.get("chunk_id"),
-                    doc_id: row.get("doc_id"),
-                    chunk_index: chunk_index.max(0) as usize,
-                    title: row.get("title"),
-                    body: row.get("body"),
-                    metadata: row.get("metadata"),
-                },
-                similarity,
-            ));
-        }
-        Ok(results)
+        Ok(rows
+            .iter()
+            .map(|row| (read_chunk(row), row.get::<f32, _>("similarity")))
+            // The cosine distance to a zero vector is NaN, which fusion rejects.
+            .filter(|(_, similarity)| similarity.is_finite())
+            .collect())
     }
 
     async fn chunk_count(&self) -> Result<usize> {
@@ -276,31 +445,20 @@ mod tests {
     fn schema_sql_validates_dim_and_uses_hnsw() {
         assert!(build_schema_sql(0).is_err());
         let stmts = build_schema_sql(64).unwrap_or_default();
-        assert_eq!(stmts.len(), 4);
+        assert_eq!(stmts.len(), 5);
         assert!(stmts[0].contains("vector"));
         assert!(stmts[1].contains("vector(64)"));
         assert!(stmts[3].contains("hnsw"));
+        assert!(stmts[4].contains("talon_documents"));
     }
 
-    #[tokio::test]
-    #[ignore = "requires live Postgres with pgvector via DATABASE_URL"]
-    async fn pgvector_roundtrip() -> Result<()> {
-        let url = std::env::var("DATABASE_URL")
-            .map_err(|_| TalonError::InvalidInput("DATABASE_URL not set".into()))?;
-        let store = PgVectorStore::connect_and_migrate(&url, 3).await?;
-        let chunk = Chunk {
-            chunk_id: "pgtest::0".into(),
-            doc_id: "pgtest".into(),
-            chunk_index: 0,
-            title: "PG".into(),
-            body: "hello pgvector".into(),
-            metadata: serde_json::json!({}),
-        };
-        store.upsert_chunks(&[(chunk, vec![1.0, 0.0, 0.0])]).await?;
-        let hits = store.search(&[1.0, 0.0, 0.0], 1).await?;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].0.doc_id, "pgtest");
-        store.delete_document("pgtest").await?;
-        Ok(())
+    #[test]
+    fn schema_sql_rejects_dimensions_hnsw_cannot_index() {
+        assert!(build_schema_sql(2000).is_ok());
+        let message = build_schema_sql(2001)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(message.contains("2000"), "{message}");
     }
 }

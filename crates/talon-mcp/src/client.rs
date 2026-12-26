@@ -1,35 +1,21 @@
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use talon_core::{Result, TalonError};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
 
+use crate::client_http::{HttpTransport, Outcome};
+use crate::client_stdio::StdioTransport;
 use crate::protocol::{
     CallToolResult, GetPromptResult, InitializeResult, JsonRpcRequest, JsonRpcResponse,
-    MAX_LINE_BYTES, MCP_PROTOCOL_VERSION, PromptDefinition, ReadResourceResult, ResourceDefinition,
-    ToolDefinition,
+    MCP_PROTOCOL_VERSION, PromptDefinition, ReadResourceResult, ResourceDefinition, ToolDefinition,
 };
 
-const SESSION_HEADER: &str = "mcp-session-id";
-const DEFAULT_TIMEOUT_SECS: u64 = 30;
-
-struct StdioTransport {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum ClientTransport {
-    Stdio(Box<Mutex<StdioTransport>>),
-    Http {
-        client: reqwest::Client,
-        url: String,
-        session_id: Mutex<Option<String>>,
-    },
+    Stdio(Box<StdioTransport>),
+    Http(HttpTransport),
 }
 
 /// MCP client supporting both stdio subprocess and Streamable HTTP transports.
@@ -40,142 +26,114 @@ pub struct McpClient {
 }
 
 impl McpClient {
+    /// Start `program` as an MCP server. The process is killed if the client is dropped.
     pub fn connect_stdio(program: &str, args: &[&str]) -> Result<Self> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| TalonError::Protocol("failed to capture child stdin".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| TalonError::Protocol("failed to capture child stdout".into()))?;
-
-        Ok(Self {
-            transport: ClientTransport::Stdio(Box::new(Mutex::new(StdioTransport {
-                child,
-                stdin,
-                stdout: BufReader::new(stdout),
-            }))),
-            next_id: AtomicU64::new(1),
-            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-        })
+        let transport = StdioTransport::spawn(program, args)?;
+        Ok(Self::new(ClientTransport::Stdio(Box::new(transport))))
     }
 
     pub fn connect_http(url: impl Into<String>) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
-            .build()
-            .map_err(|e| TalonError::Protocol(format!("http client build error: {e}")))?;
-        Ok(Self {
-            transport: ClientTransport::Http {
-                client,
-                url: url.into(),
-                session_id: Mutex::new(None),
-            },
+        let transport = HttpTransport::new(url.into())?;
+        Ok(Self::new(ClientTransport::Http(transport)))
+    }
+
+    fn new(transport: ClientTransport) -> Self {
+        Self {
+            transport,
             next_id: AtomicU64::new(1),
-            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-        })
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    /// Set the overall time limit for each request (30 seconds by default).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn new_request(&self, method: &str, params: Option<Value>) -> (u64, JsonRpcRequest) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        (id, JsonRpcRequest::new(json!(id), method, params))
     }
 
     pub async fn request(&self, method: &str, params: Option<Value>) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = JsonRpcRequest::new(json!(id), method, params);
-        let resp = match &self.transport {
-            ClientTransport::Stdio(stdio) => self.send_stdio(stdio, &req).await?,
-            ClientTransport::Http {
-                client,
-                url,
-                session_id,
-            } => self.send_http(client, url, session_id, &req).await?,
+        let (id, req) = self.new_request(method, params);
+        match tokio::time::timeout(self.timeout, self.exchange(id, &req)).await {
+            Ok(response) => into_result(response?),
+            Err(_) => {
+                // `initialize` is the one request that must not be cancelled.
+                if let ClientTransport::Stdio(stdio) = &self.transport
+                    && method != "initialize"
+                {
+                    stdio.cancel(id);
+                }
+                Err(timed_out())
+            }
+        }
+    }
+
+    /// Send a request, starting a new HTTP session if the server has ended the current one.
+    async fn exchange(&self, id: u64, req: &JsonRpcRequest) -> Result<JsonRpcResponse> {
+        let http = match &self.transport {
+            ClientTransport::Stdio(stdio) => return stdio.request(id, req).await,
+            ClientTransport::Http(http) => http,
         };
-        if let Some(err) = resp.error {
-            return Err(TalonError::Protocol(format!(
-                "MCP error {}: {}",
-                err.code, err.message
-            )));
-        }
-        resp.result
-            .ok_or_else(|| TalonError::Protocol("MCP response missing result".into()))
-    }
-
-    async fn send_stdio(
-        &self,
-        stdio: &Mutex<StdioTransport>,
-        req: &JsonRpcRequest,
-    ) -> Result<JsonRpcResponse> {
-        let encoded = serde_json::to_string(req)?;
-        let mut guard = stdio.lock().await;
-        guard.stdin.write_all(encoded.as_bytes()).await?;
-        guard.stdin.write_all(b"\n").await?;
-        guard.stdin.flush().await?;
-
-        let mut line = String::new();
-        let read_res = tokio::time::timeout(self.timeout, guard.stdout.read_line(&mut line))
-            .await
-            .map_err(|_| TalonError::Protocol("stdio MCP request timed out".into()))?;
-        let n = read_res?;
-        if n == 0 {
-            return Err(TalonError::Protocol(
-                "stdio MCP server closed stream".into(),
-            ));
-        }
-        if n > MAX_LINE_BYTES {
-            return Err(TalonError::Protocol("stdio MCP response too large".into()));
-        }
-        Ok(serde_json::from_str(line.trim())?)
-    }
-
-    async fn send_http(
-        &self,
-        client: &reqwest::Client,
-        url: &str,
-        session_id: &Mutex<Option<String>>,
-        req: &JsonRpcRequest,
-    ) -> Result<JsonRpcResponse> {
-        let mut builder = client.post(url).json(req);
-        if let Some(sid) = session_id.lock().await.clone() {
-            builder = builder.header(SESSION_HEADER, sid);
-        }
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| TalonError::Protocol(format!("http MCP request failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(TalonError::Protocol(format!(
-                "http MCP returned status {}",
-                resp.status()
-            )));
-        }
-        if let Some(sid) = resp
-            .headers()
-            .get(SESSION_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(String::from)
+        let expired = match http.request(id, req).await? {
+            Outcome::Reply(reply) => return Ok(reply),
+            Outcome::SessionExpired(expired) => expired,
+        };
         {
-            *session_id.lock().await = Some(sid);
+            let _renewing = http.renewal.lock().await;
+            // Another request may have replaced the session in the meantime.
+            if http.session().is_none_or(|current| current == expired) {
+                self.handshake().await?;
+            }
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| TalonError::Protocol(format!("http MCP body read error: {e}")))?;
-        Ok(serde_json::from_str(&body)?)
+        match http.request(id, req).await? {
+            Outcome::Reply(reply) => Ok(reply),
+            Outcome::SessionExpired(_) => Err(session_rejected()),
+        }
     }
 
+    /// Initialize the session and send `notifications/initialized`.
+    ///
+    /// Disconnects if the server picks a protocol version this client does not support.
     pub async fn initialize(&self) -> Result<InitializeResult> {
+        tokio::time::timeout(self.timeout, self.handshake())
+            .await
+            .map_err(|_| timed_out())?
+    }
+
+    async fn handshake(&self) -> Result<InitializeResult> {
         let params = json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": { "name": "talon-mcp-client", "version": env!("CARGO_PKG_VERSION") }
         });
-        let val = self.request("initialize", Some(params)).await?;
-        Ok(serde_json::from_value(val)?)
+        let (id, req) = self.new_request("initialize", Some(params));
+        let reply = match &self.transport {
+            ClientTransport::Stdio(stdio) => stdio.request(id, &req).await?,
+            ClientTransport::Http(http) => match http.request(id, &req).await? {
+                Outcome::Reply(reply) => reply,
+                Outcome::SessionExpired(_) => return Err(session_rejected()),
+            },
+        };
+        let result: InitializeResult = serde_json::from_value(into_result(reply)?)?;
+        if result.protocol_version != MCP_PROTOCOL_VERSION {
+            self.close().await?;
+            return Err(TalonError::Protocol(format!(
+                "server selected unsupported MCP protocol version '{}' (supported: {MCP_PROTOCOL_VERSION})",
+                result.protocol_version
+            )));
+        }
+
+        let initialized = JsonRpcRequest::notification("notifications/initialized", None);
+        match &self.transport {
+            ClientTransport::Stdio(stdio) => stdio.send(&initialized).await?,
+            ClientTransport::Http(http) => http.notify(&initialized).await?,
+        }
+        Ok(result)
     }
 
     pub async fn ping(&self) -> Result<()> {
@@ -237,23 +195,33 @@ impl McpClient {
         Ok(serde_json::from_value(val)?)
     }
 
+    /// End the HTTP session, or shut down the stdio server process.
     pub async fn close(&self) -> Result<()> {
         match &self.transport {
-            ClientTransport::Stdio(stdio) => {
-                let mut guard = stdio.lock().await;
-                let _ = guard.child.kill().await;
-                Ok(())
-            }
-            ClientTransport::Http {
-                client,
-                url,
-                session_id,
-            } => {
-                if let Some(sid) = session_id.lock().await.take() {
-                    let _ = client.delete(url).header(SESSION_HEADER, sid).send().await;
-                }
-                Ok(())
+            ClientTransport::Stdio(stdio) => stdio.close().await,
+            ClientTransport::Http(http) => {
+                let _ = tokio::time::timeout(self.timeout, http.close()).await;
             }
         }
+        Ok(())
     }
+}
+
+fn timed_out() -> TalonError {
+    TalonError::Protocol("MCP request timed out".into())
+}
+
+fn session_rejected() -> TalonError {
+    TalonError::Protocol("http MCP server rejected a newly created session".into())
+}
+
+fn into_result(resp: JsonRpcResponse) -> Result<Value> {
+    if let Some(err) = resp.error {
+        return Err(TalonError::Protocol(format!(
+            "MCP error {}: {}",
+            err.code, err.message
+        )));
+    }
+    resp.result
+        .ok_or_else(|| TalonError::Protocol("MCP response missing result".into()))
 }

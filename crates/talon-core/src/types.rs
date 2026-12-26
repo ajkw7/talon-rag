@@ -102,16 +102,13 @@ pub struct SearchQuery {
     pub mode: HybridMode,
     #[serde(default)]
     pub rerank: bool,
-    #[serde(default = "default_rrf_k")]
-    pub rrf_k: f32,
+    /// RRF constant for this query; `None` uses the engine's configured `FusionWeights::rrf_k`.
+    #[serde(default)]
+    pub rrf_k: Option<f32>,
 }
 
 fn default_top_k() -> usize {
     5
-}
-
-fn default_rrf_k() -> f32 {
-    DEFAULT_RRF_K
 }
 
 impl SearchQuery {
@@ -121,7 +118,7 @@ impl SearchQuery {
             top_k,
             mode: HybridMode::Rrf,
             rerank: false,
-            rrf_k: DEFAULT_RRF_K,
+            rrf_k: None,
         }
     }
 
@@ -136,7 +133,7 @@ impl SearchQuery {
                 "top_k must be in 1..={MAX_TOP_K}"
             )));
         }
-        if !self.rrf_k.is_finite() || self.rrf_k <= 0.0 {
+        if self.rrf_k.is_some_and(|k| !k.is_finite() || k <= 0.0) {
             return Err(TalonError::InvalidInput(
                 "rrf_k must be finite and > 0".into(),
             ));

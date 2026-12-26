@@ -8,7 +8,8 @@ use crate::traits::{Embedder, Reranker};
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
-fn fnv1a_hash(bytes: &[u8]) -> u64 {
+/// 64-bit FNV-1a hash, stable across platforms and releases.
+pub fn fnv1a_hash(bytes: &[u8]) -> u64 {
     let mut hash = FNV_OFFSET_BASIS;
     for byte in bytes {
         hash ^= u64::from(*byte);
@@ -73,6 +74,10 @@ impl Embedder for HashEmbedder {
             out.push(self.embed_single(text)?);
         }
         Ok(out)
+    }
+
+    fn fingerprint(&self) -> String {
+        format!("hash-v1:dim{}", self.dim)
     }
 }
 
