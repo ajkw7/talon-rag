@@ -1,0 +1,9 @@
+/target
+/ml/.venv
+/ml/**/__pycache__
+/ml/.pytest_cache
+/ml/.ruff_cache
+*.pyc
+.env
+*.tmp
+.DS_Store
