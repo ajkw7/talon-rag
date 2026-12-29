@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use talon_core::{Chunk, Document, Result, TalonError};
 use tantivy::collector::{DocSetCollector, TopDocs};
-use tantivy::query::{QueryParser, TermQuery};
+use tantivy::query::{BooleanQuery, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, STORED, STRING, Schema, TEXT, Value};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 
@@ -288,13 +288,15 @@ impl TantivyIndex {
         }
     }
 
+    /// Chunks whose title or body contain any word of `query_text`, best first. A part in double
+    /// quotes, or a word like `std::vec` that the index splits, only matches as a phrase. No other
+    /// character has a special meaning.
     pub fn search(&self, query_text: &str, top_k: usize) -> Result<Vec<(Chunk, f32)>> {
         if top_k == 0 || query_text.trim().is_empty() {
             return Ok(Vec::new());
         }
         let searcher = self.reader.searcher();
-        let parser = QueryParser::for_index(&self.index, vec![self.fields.title, self.fields.body]);
-        let query = parser.parse_query_lenient(query_text).0;
+        let query = self.text_query(query_text)?;
         let top_docs = searcher
             .search(&query, &TopDocs::with_limit(top_k))
             .map_err(|e| TalonError::Storage(format!("tantivy search error: {e}")))?;
@@ -312,7 +314,113 @@ impl TantivyIndex {
         Ok(results)
     }
 
+    fn text_query(&self, query_text: &str) -> Result<BooleanQuery> {
+        let mut clauses: Vec<Box<dyn Query>> = Vec::new();
+        for field in [self.fields.title, self.fields.body] {
+            let mut analyzer = self
+                .index
+                .tokenizer_for_field(field)
+                .map_err(|e| TalonError::Storage(format!("tantivy tokenizer error: {e}")))?;
+            for part in query_parts(query_text) {
+                let mut terms = Vec::new();
+                analyzer.token_stream(part).process(&mut |token| {
+                    terms.push((token.position, Term::from_field_text(field, &token.text)));
+                });
+                if terms.len() > 1 {
+                    clauses.push(Box::new(PhraseQuery::new_with_offset(terms)));
+                } else if let Some((_, term)) = terms.pop() {
+                    clauses.push(Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)));
+                }
+            }
+        }
+        Ok(BooleanQuery::union(clauses))
+    }
+
     pub fn chunk_count(&self) -> usize {
         self.reader.searcher().num_docs() as usize
+    }
+}
+
+/// The words of a query. What is between a pair of double quotes counts as one word.
+fn query_parts(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some((before, quoted, after)) = rest.split_once('"').and_then(|(before, tail)| {
+        let (quoted, after) = tail.split_once('"')?;
+        Some((before, quoted, after))
+    }) {
+        parts.extend(before.split_whitespace());
+        parts.push(quoted);
+        rest = after;
+    }
+    parts.extend(rest.split_whitespace());
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: &str, body: &str) -> Result<DocumentRecord> {
+        let document = Document {
+            id: id.into(),
+            title: "T".into(),
+            content: body.into(),
+            metadata: serde_json::Value::Null,
+        };
+        let chunk = Chunk {
+            chunk_id: format!("{id}#0"),
+            doc_id: id.into(),
+            chunk_index: 0,
+            title: "T".into(),
+            body: body.into(),
+            metadata: serde_json::Value::Null,
+        };
+        DocumentRecord::new(document, "test".into(), vec![(chunk, vec![1.0])])
+    }
+
+    #[test]
+    fn queries_are_plain_text() -> Result<()> {
+        let index = TantivyIndex::open_in_ram()?;
+        let bodies = [
+            ("cpp", "how to call std::vec push_back"),
+            (
+                "log",
+                "error: timeout while connecting, a well-known failure",
+            ),
+            ("url", "open http://localhost:8080/health to check"),
+            ("order", "fusion by rank, reciprocal"),
+            ("phrase", "reciprocal rank fusion"),
+        ];
+        for (id, body) in bodies {
+            index.replace_documents(&[record(id, body)?])?;
+        }
+
+        for (query, expected) in [
+            ("vec", vec!["cpp"]),
+            ("std::vec", vec!["cpp"]),
+            ("push_back(", vec!["cpp"]),
+            ("vec::std", vec![]),
+            ("error: timeout", vec!["log"]),
+            ("error:timeout", vec!["log"]),
+            ("timeout -known", vec!["log"]),
+            ("timeout NOT connecting", vec!["log"]),
+            ("title:timeout [", vec![]),
+            ("http://localhost:8080/health", vec!["url"]),
+            ("reciprocal rank", vec!["order", "phrase"]),
+            ("\"reciprocal rank\"", vec!["phrase"]),
+            ("say \"reciprocal rank\" vec", vec!["cpp", "phrase"]),
+            ("\"reciprocal rank", vec!["order", "phrase"]),
+            (":: \"\" -", vec![]),
+        ] {
+            let mut found: Vec<String> = index
+                .search(query, 10)?
+                .into_iter()
+                .map(|(chunk, _)| chunk.doc_id)
+                .collect();
+            found.sort();
+            assert_eq!(found, expected, "{query}");
+        }
+        Ok(())
     }
 }
